@@ -5,7 +5,8 @@ import {
   SERVICE_STARTED,
   SERVICE_STOPPED,
   SERVICE_STOP_ERROR,
-  getComponent,
+  ServiceEvents,
+  ServiceOptions,
   sleep,
   toError,
 } from '@sektek/utility-belt';
@@ -17,10 +18,11 @@ import {
 } from '@aws-sdk/client-sqs';
 
 import {
-  SqsBatchTransportEvents,
-  SqsBatchTransportOptions,
+  SqsComponentOptions,
   SqsTransport,
+  SqsTransportEvents,
 } from './types/index.js';
+import { getClientProvider } from './sqs-options.js';
 
 const MAX_BATCH_SIZE = 10;
 const DEFAULT_FLUSH_INTERVAL_MS = 100;
@@ -31,6 +33,65 @@ const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_RETRY_BACKOFF_MS = 100;
 const DEFAULT_MAX_RETRY_BACKOFF_MS = 5000;
 const DEFAULT_STOP_TIMEOUT_MS = 30_000;
+
+/**
+ * Options for {@link SqsBatchTransport}. Exactly one of `client` and
+ * `clientProvider` is required. The queue URL arrives on each request, so the
+ * transport takes no queue option.
+ */
+export type SqsBatchTransportOptions = ServiceOptions &
+  SqsComponentOptions & {
+    /**
+     * The most messages one `SendMessageBatch` request carries. A batch is sent
+     * as soon as it holds this many messages. Defaults to `10`, which is also
+     * the SQS maximum.
+     */
+    maxBatchSize?: number;
+    /**
+     * Milliseconds a partial batch waits, counted from its first message,
+     * before it is sent. Defaults to `100`.
+     */
+    flushIntervalMs?: number;
+    /**
+     * The most batches that may exist at once, counting open batches and
+     * batches still being delivered, retries included. Defaults to `10`.
+     */
+    maxBatches?: number;
+    /**
+     * Milliseconds `send()` waits for capacity when `maxBatches` is reached
+     * before it rejects. Defaults to `5000`.
+     */
+    capacityWaitTimeoutMs?: number;
+    /**
+     * Milliseconds one `SendMessageBatch` request may take before it is aborted
+     * and counted as a failed attempt. Defaults to `10000`.
+     */
+    requestTimeoutMs?: number;
+    /**
+     * The most times one message is attempted, the first attempt included.
+     * Defaults to `3`.
+     */
+    maxAttempts?: number;
+    /**
+     * Milliseconds to wait before the first retry. Each further retry doubles
+     * the wait, up to `maxRetryBackoffMs`. Defaults to `100`.
+     */
+    retryBackoffMs?: number;
+    /** The longest wait between two retries, in milliseconds. Defaults to `5000`. */
+    maxRetryBackoffMs?: number;
+    /**
+     * Milliseconds `stop()` waits for queued and in-flight batches, retries
+     * included, before it aborts the remaining requests and fails. Defaults to
+     * `30000`.
+     */
+    stopTimeoutMs?: number;
+  };
+
+/**
+ * Events emitted by {@link SqsBatchTransport}: the transport events and the
+ * service lifecycle events.
+ */
+export type SqsBatchTransportEvents = SqsTransportEvents & ServiceEvents;
 
 type Entry = { id: string; request: SendMessageCommandInput };
 
@@ -107,7 +168,7 @@ const toBatchEntry = ({
  *
  * @example
  * ```ts
- * const transport = new SqsBatchTransport({ client: () => sqsClient });
+ * const transport = new SqsBatchTransport({ client: sqsClient });
  * transport.on('message:sent', request => markDelivered(request));
  * transport.on('message:error', (error, request) => deadLetter(request));
  * const channel = new SqsChannel({ queueUrl, transport });
@@ -136,12 +197,14 @@ export class SqsBatchTransport
 
   /**
    * @param opts - The transport options.
+   * @throws {Error} If neither or both of `client` and `clientProvider` are
+   * given.
    * @throws {RangeError} If `maxBatchSize` is not between 1 and 10, or another
    * numeric option is not a positive number.
    */
   constructor(opts: SqsBatchTransportOptions) {
     super(opts);
-    this.#client = getComponent(opts.client, 'get', { name: 'client' });
+    this.#client = getClientProvider(opts);
     this.#maxBatchSize = opts.maxBatchSize ?? MAX_BATCH_SIZE;
     this.#flushIntervalMs = opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
     this.#maxBatches = opts.maxBatches ?? DEFAULT_MAX_BATCHES;

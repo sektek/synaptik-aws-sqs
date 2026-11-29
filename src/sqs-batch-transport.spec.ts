@@ -11,9 +11,11 @@ import {
 import { expect, use } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 
+import {
+  SqsBatchTransport,
+  SqsBatchTransportOptions,
+} from './sqs-batch-transport.js';
 import { ElasticMqQueues } from '../test/elasticmq-queues.js';
-import { SqsBatchTransport } from './sqs-batch-transport.js';
-import { SqsBatchTransportOptions } from './types/index.js';
 
 use(chaiAsPromised);
 
@@ -79,7 +81,7 @@ describe('SqsBatchTransport', function () {
 
   const newTransport = (opts: Partial<SqsBatchTransportOptions> = {}) => {
     const transport = new SqsBatchTransport({
-      client: () => queues.client,
+      client: queues.client,
       flushIntervalMs: 20,
       retryBackoffMs: 5,
       processManager,
@@ -112,7 +114,7 @@ describe('SqsBatchTransport', function () {
       },
     } as unknown as SQSClient;
 
-    return { calls, client: () => client };
+    return { calls, client };
   };
 
   const spyClient = () => {
@@ -128,7 +130,7 @@ describe('SqsBatchTransport', function () {
       },
     } as unknown as SQSClient;
 
-    return { calls, client: () => client };
+    return { calls, client };
   };
 
   const receiveAll = async (url = queueUrl) => {
@@ -705,6 +707,62 @@ describe('SqsBatchTransport', function () {
     it('should reject a non-positive option', function () {
       expect(() => newTransport({ maxBatches: 0 })).to.throw(RangeError);
       expect(() => newTransport({ stopTimeoutMs: -1 })).to.throw(RangeError);
+    });
+  });
+
+  describe('client options', function () {
+    const sendOne = async (opts: Partial<SqsBatchTransportOptions>) => {
+      const transport = newTransport({ client: undefined, ...opts });
+
+      await transport.send(message('via-provider'));
+      await transport.stop();
+
+      return receiveAll();
+    };
+
+    it('should accept a clientProvider function', async function () {
+      const bodies = await sendOne({ clientProvider: () => queues.client });
+
+      expect(bodies).to.deep.equal(['via-provider']);
+    });
+
+    it('should accept a clientProvider with a get method', async function () {
+      const bodies = await sendOne({
+        clientProvider: { get: () => queues.client },
+      });
+
+      expect(bodies).to.deep.equal(['via-provider']);
+    });
+
+    it('should resolve the client when it sends a batch', async function () {
+      let resolved = 0;
+      const transport = newTransport({
+        client: undefined,
+        clientProvider: () => {
+          resolved++;
+
+          return queues.client;
+        },
+      });
+
+      expect(resolved).to.equal(0);
+
+      await transport.send(message('lazy'));
+      await transport.stop();
+
+      expect(resolved).to.equal(1);
+    });
+
+    it('should throw when neither client nor clientProvider is given', function () {
+      expect(() => newTransport({ client: undefined })).to.throw(
+        'Either client or clientProvider must be provided',
+      );
+    });
+
+    it('should throw when both client and clientProvider are given', function () {
+      expect(() =>
+        newTransport({ clientProvider: () => queues.client }),
+      ).to.throw('Only one of client or clientProvider may be provided');
     });
   });
 });
