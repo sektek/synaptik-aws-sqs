@@ -5,7 +5,8 @@ import {
   SERVICE_STARTED,
   SERVICE_STOPPED,
   SERVICE_STOP_ERROR,
-  getComponent,
+  ServiceEvents,
+  ServiceOptions,
   sleep,
   toError,
 } from '@sektek/utility-belt';
@@ -19,10 +20,11 @@ import {
 import {
   MESSAGE_DELETED,
   MESSAGE_DELETE_ERROR,
-  SqsBatchDeleteSettlerEvents,
-  SqsBatchDeleteSettlerOptions,
+  SqsQueueComponentOptions,
   SqsSettler,
+  SqsSettlerEvents,
 } from './types/index.js';
+import { getClientProvider, getQueueUrlProvider } from './sqs-options.js';
 
 const MAX_BATCH_SIZE = 10;
 const DEFAULT_SAFETY_MARGIN_MS = 1000;
@@ -38,6 +40,56 @@ type Entry = {
 };
 
 type Failure = { entry: Entry; error: Error; retryable: boolean };
+
+/**
+ * Options for {@link SqsBatchDeleteSettler}. Exactly one of `client` and
+ * `clientProvider`, and exactly one of `queueUrl` and `queueUrlProvider`, is
+ * required.
+ */
+export type SqsBatchDeleteSettlerOptions = ServiceOptions &
+  SqsQueueComponentOptions & {
+    /**
+     * The visibility timeout, in seconds, that applies to the received messages.
+     * A delete that lands after it is reported as a failure, because SQS may
+     * already have returned the message to the queue.
+     */
+    visibilityTimeoutSeconds: number;
+    /**
+     * Milliseconds before the visibility timeout expires that a delete is given
+     * up on. A queued delete's deadline is the time it was queued plus the
+     * visibility timeout minus this margin. A batch is also sent as soon as the
+     * earliest deadline in it is this close, which leaves the margin for the
+     * request itself. Defaults to `1000`.
+     */
+    safetyMarginMs?: number;
+    /**
+     * The most deletes one `DeleteMessageBatch` request carries. A batch is sent
+     * as soon as it holds this many deletes. Defaults to `10`, which is also the
+     * SQS maximum.
+     */
+    maxBatchSize?: number;
+    /**
+     * Milliseconds a queued delete waits for a batch to fill before the batch is
+     * sent. Defaults to `100`.
+     */
+    flushIntervalMs?: number;
+    /**
+     * Milliseconds one `DeleteMessageBatch` request may take before it is
+     * aborted and counted as a failed attempt. Defaults to `10000`.
+     */
+    requestTimeoutMs?: number;
+    /**
+     * Milliseconds `stop()` waits for queued and in-flight deletes before it
+     * aborts the remaining requests and fails. Defaults to `30000`.
+     */
+    stopTimeoutMs?: number;
+  };
+
+/**
+ * Events emitted by {@link SqsBatchDeleteSettler}: the settler events and the
+ * service lifecycle events.
+ */
+export type SqsBatchDeleteSettlerEvents = SqsSettlerEvents & ServiceEvents;
 
 const assertPositive = (name: string, value: number) => {
   if (!Number.isFinite(value) || value <= 0) {
@@ -68,6 +120,9 @@ const isPermanentFailure = (error: unknown): boolean =>
  * retried; it is reported through `message:deleteError` as a late delete, and
  * the message may be delivered again.
  *
+ * The queue URL is resolved through `queueUrl` or `queueUrlProvider` each time
+ * a batch is sent, and the client through `client` or `clientProvider`.
+ *
  * A batch is sent when it holds `maxBatchSize` deletes, when
  * `flushIntervalMs` has passed since its oldest delete was queued, or when the
  * earliest deadline in it is within `safetyMarginMs`, whichever comes first.
@@ -83,7 +138,7 @@ const isPermanentFailure = (error: unknown): boolean =>
  * @example
  * ```ts
  * const settler = new SqsBatchDeleteSettler({
- *   client: () => sqsClient,
+ *   client: sqsClient,
  *   queueUrl,
  *   visibilityTimeoutSeconds: 30,
  * });
@@ -95,7 +150,7 @@ export class SqsBatchDeleteSettler
   implements SqsSettler, EventEmittingService<SqsBatchDeleteSettlerEvents>
 {
   #client: ProviderFn<SQSClient>;
-  #queueUrl: string;
+  #queueUrl: ProviderFn<string>;
   #visibilityTimeoutMs: number;
   #safetyMarginMs: number;
   #maxBatchSize: number;
@@ -111,14 +166,16 @@ export class SqsBatchDeleteSettler
 
   /**
    * @param opts - The settler options.
+   * @throws {Error} If neither or both of `client` and `clientProvider`, or of
+   * `queueUrl` and `queueUrlProvider`, are given.
    * @throws {RangeError} If `maxBatchSize` is not between 1 and 10, a numeric
    * option is not a positive number, or `safetyMarginMs` is negative or leaves
    * no time within the visibility timeout.
    */
   constructor(opts: SqsBatchDeleteSettlerOptions) {
     super(opts);
-    this.#client = getComponent(opts.client, 'get', { name: 'client' });
-    this.#queueUrl = opts.queueUrl;
+    this.#client = getClientProvider(opts);
+    this.#queueUrl = getQueueUrlProvider(opts);
     this.#visibilityTimeoutMs = opts.visibilityTimeoutSeconds * 1000;
     this.#safetyMarginMs = opts.safetyMarginMs ?? DEFAULT_SAFETY_MARGIN_MS;
     this.#maxBatchSize = opts.maxBatchSize ?? MAX_BATCH_SIZE;
@@ -290,7 +347,7 @@ export class SqsBatchDeleteSettler
       const client = await this.#client();
       const response = await client.send(
         new DeleteMessageBatchCommand({
-          QueueUrl: this.#queueUrl,
+          QueueUrl: await this.#queueUrl(),
           Entries: entries.map(
             ({ message }, index): DeleteMessageBatchRequestEntry => ({
               Id: String(index),
