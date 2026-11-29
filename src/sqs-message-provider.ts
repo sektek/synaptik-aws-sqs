@@ -1,22 +1,66 @@
 import {
   AbstractService,
+  ErrorHandlerFn,
   EventEmittingService,
   IterableProvider,
   ProviderFn,
   SERVICE_STARTED,
   SERVICE_STOPPED,
-  getComponent,
+  ServiceEvents,
+  ServiceOptions,
 } from '@sektek/utility-belt';
-import { Message, ReceiveMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
-
 import {
-  SqsMessageProviderEvents,
-  SqsMessageProviderOptions,
-} from './types/index.js';
+  Message,
+  MessageSystemAttributeName,
+  ReceiveMessageCommand,
+  SQSClient,
+} from '@aws-sdk/client-sqs';
+
+import { getClientProvider, getQueueUrlProvider } from './sqs-options.js';
+import { SqsQueueComponentOptions } from './types/index.js';
 
 const DEFAULT_WAIT_TIME_SECONDS = 20;
 /** The most messages one poll receives when `maxNumberOfMessages` is unset. */
 export const DEFAULT_MAX_NUMBER_OF_MESSAGES = 10;
+
+/**
+ * Events emitted by {@link SqsMessageProvider}, in addition to the service
+ * lifecycle events.
+ */
+export type SqsMessageProviderEvents = ServiceEvents & {
+  /** A message was retrieved from the queue. */
+  'message:received': (message: Message) => void;
+  /** A poll failed. The listener receives the error. */
+  'message:error': ErrorHandlerFn;
+};
+
+/**
+ * Options for {@link SqsMessageProvider}. Exactly one of `client` and
+ * `clientProvider`, and exactly one of `queueUrl` and `queueUrlProvider`, is
+ * required.
+ */
+export type SqsMessageProviderOptions = ServiceOptions &
+  SqsQueueComponentOptions & {
+    /**
+     * Seconds each ReceiveMessage request waits for messages to arrive.
+     * Defaults to `20`, the SQS maximum.
+     */
+    waitTimeSeconds?: number;
+    /**
+     * The maximum number of messages one poll returns. Defaults to `10`, the
+     * SQS maximum.
+     */
+    maxNumberOfMessages?: number;
+    /**
+     * Seconds a received message stays invisible to other consumers. When
+     * omitted, the queue's own visibility timeout applies.
+     */
+    visibilityTimeout?: number;
+    /** Names of the message attributes to return with each message. */
+    messageAttributeNames?: string[];
+    /** Names of the system attributes to return with each message. */
+    messageSystemAttributeNames?: MessageSystemAttributeName[];
+  };
 
 /**
  * A long-polling {@link IterableProvider} of native SQS `Message` objects.
@@ -26,6 +70,9 @@ export const DEFAULT_MAX_NUMBER_OF_MESSAGES = 10;
  * metadata intact. The provider only retrieves messages. It never deletes or
  * acknowledges them, so an unsettled message reappears after its visibility
  * timeout.
+ *
+ * Takes `client` or `clientProvider`, and `queueUrl` or `queueUrlProvider`.
+ * The queue URL is resolved on every poll.
  *
  * Emits `message:received` once per message, and `message:error` with the
  * error when a poll fails, before rethrowing it. Also emits the `service:*`
@@ -39,7 +86,7 @@ export const DEFAULT_MAX_NUMBER_OF_MESSAGES = 10;
  * @example
  * ```ts
  * const provider = new SqsMessageProvider({
- *   client: () => sqsClient,
+ *   client: sqsClient,
  *   queueUrl,
  * });
  * const processor = new ProcessingIterableProvider({
@@ -55,7 +102,7 @@ export class SqsMessageProvider
     EventEmittingService<SqsMessageProviderEvents>
 {
   #client: ProviderFn<SQSClient>;
-  #queueUrl: string;
+  #queueUrl: ProviderFn<string>;
   #waitTimeSeconds: number;
   #maxNumberOfMessages: number;
   #visibilityTimeout: number | undefined;
@@ -65,11 +112,13 @@ export class SqsMessageProvider
 
   /**
    * @param opts - The provider options.
+   * @throws {Error} If neither or both of `client`/`clientProvider`, or of
+   *         `queueUrl`/`queueUrlProvider`, are provided.
    */
   constructor(opts: SqsMessageProviderOptions) {
     super(opts);
-    this.#client = getComponent(opts.client, 'get');
-    this.#queueUrl = opts.queueUrl;
+    this.#client = getClientProvider(opts);
+    this.#queueUrl = getQueueUrlProvider(opts);
     this.#waitTimeSeconds = opts.waitTimeSeconds ?? DEFAULT_WAIT_TIME_SECONDS;
     this.#maxNumberOfMessages =
       opts.maxNumberOfMessages ?? DEFAULT_MAX_NUMBER_OF_MESSAGES;
@@ -117,7 +166,7 @@ export class SqsMessageProvider
       const client = await this.#client();
       const { Messages = [] } = await client.send(
         new ReceiveMessageCommand({
-          QueueUrl: this.#queueUrl,
+          QueueUrl: await this.#queueUrl(),
           WaitTimeSeconds: this.#waitTimeSeconds,
           MaxNumberOfMessages: this.#maxNumberOfMessages,
           VisibilityTimeout: this.#visibilityTimeout,

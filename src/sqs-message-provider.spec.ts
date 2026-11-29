@@ -44,7 +44,7 @@ describe('SqsMessageProvider', function () {
     opts: Partial<ConstructorParameters<typeof SqsMessageProvider>[0]> = {},
   ) =>
     new SqsMessageProvider({
-      client: () => queues.client,
+      client: queues.client,
       queueUrl,
       waitTimeSeconds: 1,
       processManager,
@@ -166,16 +166,100 @@ describe('SqsMessageProvider', function () {
       expect(message.MessageAttributes?.kind?.StringValue).to.equal('greeting');
       expect(message.Attributes?.SentTimestamp).to.be.a('string');
     });
+  });
 
-    it('should resolve a plain function client', async function () {
-      const provider = new SqsMessageProvider({
-        client: { get: () => client },
-        queueUrl,
-        waitTimeSeconds: 1,
-        processManager,
+  describe('client options', function () {
+    it('should resolve a clientProvider function', async function () {
+      const provider = newProvider({
+        client: undefined,
+        clientProvider: () => queues.client,
       });
 
       expect(await provider.values()).to.deep.equal([]);
+    });
+
+    it('should resolve a clientProvider object', async function () {
+      const provider = newProvider({
+        client: undefined,
+        clientProvider: { get: () => queues.client },
+      });
+
+      expect(await provider.values()).to.deep.equal([]);
+    });
+
+    it('should throw when neither client nor clientProvider is given', function () {
+      expect(() => newProvider({ client: undefined })).to.throw(
+        'Either client or clientProvider must be provided',
+      );
+    });
+
+    it('should throw when both client and clientProvider are given', function () {
+      expect(() =>
+        newProvider({ clientProvider: () => queues.client }),
+      ).to.throw('Only one of client or clientProvider may be provided');
+    });
+  });
+
+  describe('queue url options', function () {
+    it('should resolve a queueUrlProvider function', async function () {
+      await send('one');
+      const provider = newProvider({
+        queueUrl: undefined,
+        queueUrlProvider: () => queueUrl,
+      });
+
+      expect((await provider.values()).map(m => m.Body)).to.deep.equal(['one']);
+    });
+
+    it('should resolve a queueUrlProvider object', async function () {
+      await send('one');
+      const provider = newProvider({
+        queueUrl: undefined,
+        queueUrlProvider: { get: () => queueUrl },
+      });
+
+      expect((await provider.values()).map(m => m.Body)).to.deep.equal(['one']);
+    });
+
+    it('should resolve the queue url on every poll', async function () {
+      this.timeout(5000);
+      const get = sinon.stub().resolves(queueUrl);
+      const provider = newProvider({
+        queueUrl: undefined,
+        queueUrlProvider: () => get(),
+      });
+
+      await provider.values();
+      await provider.values();
+
+      expect(get).to.have.been.calledTwice;
+    });
+
+    it('should emit message:error when the queue url cannot be resolved', async function () {
+      const failure = new Error('no queue');
+      const provider = newProvider({
+        queueUrl: undefined,
+        queueUrlProvider: () => {
+          throw failure;
+        },
+      });
+      const errors: Error[] = [];
+      provider.on('message:error', err => errors.push(err));
+
+      await expect(provider.values()).to.be.rejectedWith(failure);
+      expect(errors).to.deep.equal([failure]);
+    });
+
+    it('should throw when neither queueUrl nor queueUrlProvider is given', function () {
+      expect(() => newProvider({ queueUrl: undefined })).to.throw(
+        'Either queueUrl or queueUrlProvider must be provided',
+      );
+    });
+
+    it('should throw when both queueUrl and queueUrlProvider are given', function () {
+      expect(() => newProvider({ queueUrlProvider: () => queueUrl })).to.throw(
+        'Only one of queueUrl or queueUrlProvider may be provided',
+      );
     });
   });
 
@@ -240,7 +324,8 @@ describe('SqsMessageProvider', function () {
     it('should emit and rethrow when the client cannot be resolved', async function () {
       const failure = new Error('no client');
       const provider = newProvider({
-        client: () => {
+        client: undefined,
+        clientProvider: () => {
           throw failure;
         },
       });
