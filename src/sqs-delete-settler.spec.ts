@@ -50,7 +50,7 @@ describe('SqsDeleteSettler', function () {
 
   it('deletes the message so it does not reappear', async function () {
     const settler = new SqsDeleteSettler({
-      client: () => queues.client,
+      client: queues.client,
       queueUrl,
     });
     const message = await receiveOne();
@@ -63,7 +63,7 @@ describe('SqsDeleteSettler', function () {
 
   it('emits message:deleted once', async function () {
     const settler = new SqsDeleteSettler({
-      client: () => queues.client,
+      client: queues.client,
       queueUrl,
     });
     const deleted = fake();
@@ -78,9 +78,9 @@ describe('SqsDeleteSettler', function () {
     expect(failed.called).to.be.false;
   });
 
-  it('accepts a provider object for the client', async function () {
+  it('accepts a clientProvider function', async function () {
     const settler = new SqsDeleteSettler({
-      client: { get: async () => queues.client },
+      clientProvider: () => queues.client,
       queueUrl,
     });
     const deleted = fake();
@@ -91,9 +91,85 @@ describe('SqsDeleteSettler', function () {
     expect(deleted.calledOnce).to.be.true;
   });
 
+  it('accepts a clientProvider object', async function () {
+    const settler = new SqsDeleteSettler({
+      clientProvider: { get: async () => queues.client },
+      queueUrl,
+    });
+    const deleted = fake();
+    settler.on('message:deleted', deleted);
+
+    await settler.add(await receiveOne());
+
+    expect(deleted.calledOnce).to.be.true;
+  });
+
+  it('accepts a queueUrlProvider function resolved on add', async function () {
+    const provider = fake(() => queueUrl);
+    const settler = new SqsDeleteSettler({
+      client: queues.client,
+      queueUrlProvider: provider,
+    });
+    const deleted = fake();
+    settler.on('message:deleted', deleted);
+    expect(provider.called).to.be.false;
+
+    await settler.add(await receiveOne());
+
+    expect(provider.calledOnce).to.be.true;
+    expect(deleted.calledOnce).to.be.true;
+  });
+
+  it('accepts a queueUrlProvider object', async function () {
+    const settler = new SqsDeleteSettler({
+      client: queues.client,
+      queueUrlProvider: { get: async () => queueUrl },
+    });
+    const deleted = fake();
+    settler.on('message:deleted', deleted);
+
+    await settler.add(await receiveOne());
+
+    expect(deleted.calledOnce).to.be.true;
+  });
+
+  it('throws when neither client nor clientProvider is given', function () {
+    expect(() => new SqsDeleteSettler({ queueUrl })).to.throw(
+      'Either client or clientProvider must be provided',
+    );
+  });
+
+  it('throws when both client and clientProvider are given', function () {
+    expect(
+      () =>
+        new SqsDeleteSettler({
+          client: queues.client,
+          clientProvider: () => queues.client,
+          queueUrl,
+        }),
+    ).to.throw('Only one of client or clientProvider may be provided');
+  });
+
+  it('throws when neither queueUrl nor queueUrlProvider is given', function () {
+    expect(() => new SqsDeleteSettler({ client: queues.client })).to.throw(
+      'Either queueUrl or queueUrlProvider must be provided',
+    );
+  });
+
+  it('throws when both queueUrl and queueUrlProvider are given', function () {
+    expect(
+      () =>
+        new SqsDeleteSettler({
+          client: queues.client,
+          queueUrl,
+          queueUrlProvider: () => queueUrl,
+        }),
+    ).to.throw('Only one of queueUrl or queueUrlProvider may be provided');
+  });
+
   it('emits message:deleteError and rejects when deletion fails', async function () {
     const settler = new SqsDeleteSettler({
-      client: () => queues.client,
+      client: queues.client,
       queueUrl,
     });
     const deleted = fake();
@@ -113,7 +189,7 @@ describe('SqsDeleteSettler', function () {
   it('emits message:deleteError when the client provider fails', async function () {
     const error = new Error('no client');
     const settler = new SqsDeleteSettler({
-      client: () => {
+      clientProvider: () => {
         throw error;
       },
       queueUrl,
