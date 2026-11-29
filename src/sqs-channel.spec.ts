@@ -36,7 +36,10 @@ describe('SqsChannel', function () {
 
   describe('request building', function () {
     it('should serialize the event as JSON by default', async function () {
-      const channel = new SqsChannel({ queueUrl: () => QUEUE_URL, transport });
+      const channel = new SqsChannel({
+        queueUrlProvider: () => QUEUE_URL,
+        transport,
+      });
 
       await channel.send(event);
 
@@ -49,7 +52,7 @@ describe('SqsChannel', function () {
 
     it('should use a custom serializer', async function () {
       const channel = new SqsChannel({
-        queueUrl: () => QUEUE_URL,
+        queueUrlProvider: () => QUEUE_URL,
         serializer: (e: Event) => `custom:${e.id}`,
         transport,
       });
@@ -62,7 +65,7 @@ describe('SqsChannel', function () {
     it('should accept provider and transport instances', async function () {
       const fake = new FakeTransport();
       const channel = new SqsChannel({
-        queueUrl: { get: () => QUEUE_URL },
+        queueUrlProvider: { get: () => QUEUE_URL },
         transport: fake,
       });
 
@@ -72,9 +75,31 @@ describe('SqsChannel', function () {
       expect(fake.requests[0].QueueUrl).to.equal(QUEUE_URL);
     });
 
+    it('should accept a fixed queueUrl', async function () {
+      const channel = new SqsChannel({ queueUrl: QUEUE_URL, transport });
+
+      await channel.send(event);
+
+      expect(requests[0].QueueUrl).to.equal(QUEUE_URL);
+    });
+
+    it('should require exactly one of queueUrl and queueUrlProvider', function () {
+      expect(() => new SqsChannel({ transport })).to.throw(
+        'Either queueUrl or queueUrlProvider must be provided',
+      );
+      expect(
+        () =>
+          new SqsChannel({
+            queueUrl: QUEUE_URL,
+            queueUrlProvider: () => QUEUE_URL,
+            transport,
+          }),
+      ).to.throw('Only one of queueUrl or queueUrlProvider may be provided');
+    });
+
     it('should resolve the queue URL from the event', async function () {
       const channel = new SqsChannel({
-        queueUrl: (e: Event) => `${QUEUE_URL}-${e.type}`,
+        queueUrlProvider: (e: Event) => `${QUEUE_URL}-${e.type}`,
         transport,
       });
 
@@ -84,7 +109,10 @@ describe('SqsChannel', function () {
     });
 
     it('should omit optional fields by default', async function () {
-      const channel = new SqsChannel({ queueUrl: () => QUEUE_URL, transport });
+      const channel = new SqsChannel({
+        queueUrlProvider: () => QUEUE_URL,
+        transport,
+      });
 
       await channel.send(event);
 
@@ -110,7 +138,7 @@ describe('SqsChannel', function () {
         AWSTraceHeader: { DataType: 'String', StringValue: 'Root=1-abc' },
       };
       const channel = new SqsChannel({
-        queueUrl: () => QUEUE_URL,
+        queueUrlProvider: () => QUEUE_URL,
         messageAttributes: track(messageAttributes),
         delaySeconds: track(7),
         messageDeduplicationId: track('dedup'),
@@ -136,7 +164,7 @@ describe('SqsChannel', function () {
   describe('FIFO queues', function () {
     it('should preserve the group and deduplication IDs', async function () {
       const channel = new SqsChannel({
-        queueUrl: () => FIFO_QUEUE_URL,
+        queueUrlProvider: () => FIFO_QUEUE_URL,
         messageGroupId: (e: Event) => `group-${e.type}`,
         messageDeduplicationId: (e: Event) => e.id,
         transport,
@@ -150,7 +178,7 @@ describe('SqsChannel', function () {
 
     it('should allow a missing deduplication ID', async function () {
       const channel = new SqsChannel({
-        queueUrl: () => FIFO_QUEUE_URL,
+        queueUrlProvider: () => FIFO_QUEUE_URL,
         messageGroupId: () => 'group',
         transport,
       });
@@ -162,7 +190,7 @@ describe('SqsChannel', function () {
 
     it('should reject a delay', async function () {
       const channel = new SqsChannel({
-        queueUrl: () => FIFO_QUEUE_URL,
+        queueUrlProvider: () => FIFO_QUEUE_URL,
         messageGroupId: () => 'group',
         delaySeconds: () => 5,
         transport,
@@ -174,7 +202,7 @@ describe('SqsChannel', function () {
 
     it('should reject a delay of zero', async function () {
       const channel = new SqsChannel({
-        queueUrl: () => FIFO_QUEUE_URL,
+        queueUrlProvider: () => FIFO_QUEUE_URL,
         messageGroupId: () => 'group',
         delaySeconds: () => 0,
         transport,
@@ -185,7 +213,7 @@ describe('SqsChannel', function () {
 
     it('should require a message group ID', async function () {
       const channel = new SqsChannel({
-        queueUrl: () => FIFO_QUEUE_URL,
+        queueUrlProvider: () => FIFO_QUEUE_URL,
         transport,
       });
 
@@ -195,7 +223,7 @@ describe('SqsChannel', function () {
 
     it('should allow a delay and no group ID on standard queues', async function () {
       const channel = new SqsChannel({
-        queueUrl: () => QUEUE_URL,
+        queueUrlProvider: () => QUEUE_URL,
         delaySeconds: () => 5,
         transport,
       });
@@ -209,7 +237,10 @@ describe('SqsChannel', function () {
   describe('channel events', function () {
     it('should emit received and delivered events', async function () {
       const emitted: string[] = [];
-      const channel = new SqsChannel({ queueUrl: () => QUEUE_URL, transport });
+      const channel = new SqsChannel({
+        queueUrlProvider: () => QUEUE_URL,
+        transport,
+      });
       channel.on('event:received', () => emitted.push('received'));
       channel.on('event:delivered', () => emitted.push('delivered'));
 
@@ -223,7 +254,7 @@ describe('SqsChannel', function () {
       const errors: unknown[] = [];
       let delivered = false;
       const channel = new SqsChannel({
-        queueUrl: () => QUEUE_URL,
+        queueUrlProvider: () => QUEUE_URL,
         transport: async () => {
           throw error;
         },
@@ -239,7 +270,7 @@ describe('SqsChannel', function () {
     it('should reject with a provider error and not call the transport', async function () {
       const error = new Error('no queue');
       const channel = new SqsChannel({
-        queueUrl: () => {
+        queueUrlProvider: () => {
           throw error;
         },
         transport,
@@ -261,7 +292,10 @@ describe('SqsChannel', function () {
 
     beforeEach(function () {
       fake = new FakeTransport();
-      channel = new SqsChannel({ queueUrl: () => QUEUE_URL, transport: fake });
+      channel = new SqsChannel({
+        queueUrlProvider: () => QUEUE_URL,
+        transport: fake,
+      });
       calls = [];
       channel.on('message:sent', (...args) =>
         calls.push({ name: 'sent', args }),
@@ -314,7 +348,7 @@ describe('SqsChannel', function () {
 
     it('should not emit transport events for a function transport', async function () {
       const plain = new SqsChannel({
-        queueUrl: () => QUEUE_URL,
+        queueUrlProvider: () => QUEUE_URL,
         transport,
       });
       let emitted = false;
