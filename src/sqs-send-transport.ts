@@ -2,23 +2,26 @@ import {
   AbstractEventComponent,
   EventComponentOptions,
 } from '@sektek/synaptik';
-import { ProviderComponent, getComponent } from '@sektek/utility-belt';
 import {
   SQSClient,
   SendMessageCommand,
   SendMessageCommandInput,
 } from '@aws-sdk/client-sqs';
 
-import { SqsTransport, SqsTransportEvents } from './types/index.js';
+import {
+  SqsComponentOptions,
+  SqsTransport,
+  SqsTransportEvents,
+} from './types/index.js';
+import { getClientProvider } from './sqs-options.js';
 
 /**
- * Options for {@link SqsSendTransport}.
+ * Options for {@link SqsSendTransport}. Exactly one of `client` and
+ * `clientProvider` is required. The queue URL arrives on each request, so there
+ * is no queue option.
  */
 export type SqsSendTransportOptions =
-  EventComponentOptions<SqsTransportEvents> & {
-    /** Provides the SQS client used to send messages. */
-    client: ProviderComponent<SQSClient>;
-  };
+  EventComponentOptions<SqsTransportEvents> & SqsComponentOptions;
 
 /**
  * Sends each message immediately with `SendMessage` and waits for the AWS
@@ -31,14 +34,15 @@ export class SqsSendTransport
   extends AbstractEventComponent<SqsTransportEvents>
   implements SqsTransport
 {
-  #client: () => SQSClient | PromiseLike<SQSClient>;
+  #clientProvider: () => SQSClient | PromiseLike<SQSClient>;
 
   /**
    * @param opts - The transport options.
+   * @throws {Error} If neither or both of `client` and `clientProvider` are set.
    */
   constructor(opts: SqsSendTransportOptions) {
     super(opts);
-    this.#client = getComponent(opts.client, 'get', { name: 'client' });
+    this.#clientProvider = getClientProvider(opts);
   }
 
   /**
@@ -50,7 +54,7 @@ export class SqsSendTransport
    */
   async send(request: SendMessageCommandInput): Promise<void> {
     try {
-      const client = await this.#client();
+      const client = await this.#clientProvider();
       const result = await client.send(new SendMessageCommand(request));
 
       this.emit('message:sent', request, result);
