@@ -1,25 +1,21 @@
-import {
-  AbstractEventComponent,
-  EventComponentOptions,
-} from '@sektek/synaptik';
 import { DeleteMessageCommand, Message, SQSClient } from '@aws-sdk/client-sqs';
-import { ProviderComponent, getComponent } from '@sektek/utility-belt';
+import { AbstractEventComponent } from '@sektek/synaptik';
+import { ProviderFn } from '@sektek/utility-belt';
 
 import {
   MESSAGE_DELETED,
   MESSAGE_DELETE_ERROR,
+  SqsQueueComponentOptions,
   SqsSettler,
 } from './types/index.js';
+import { getClientProvider, getQueueUrlProvider } from './sqs-options.js';
 
 /**
- * Options for {@link SqsDeleteSettler}.
+ * Options for {@link SqsDeleteSettler}. Exactly one of `client` and
+ * `clientProvider`, and exactly one of `queueUrl` and `queueUrlProvider`, must
+ * be provided.
  */
-export type SqsDeleteSettlerOptions = EventComponentOptions & {
-  /** Provides the SQS client used to delete messages. */
-  client: ProviderComponent<SQSClient>;
-  /** The URL of the queue the messages were received from. */
-  queueUrl: string;
-};
+export type SqsDeleteSettlerOptions = SqsQueueComponentOptions;
 
 /**
  * Settles a message by deleting it from the queue immediately.
@@ -31,16 +27,18 @@ export class SqsDeleteSettler
   extends AbstractEventComponent
   implements SqsSettler
 {
-  #client: () => SQSClient | PromiseLike<SQSClient>;
-  #queueUrl: string;
+  #clientProvider: ProviderFn<SQSClient>;
+  #queueUrlProvider: ProviderFn<string>;
 
   /**
    * @param opts - The settler options.
+   * @throws {Error} If neither or both of `client` and `clientProvider`, or of
+   *   `queueUrl` and `queueUrlProvider`, are provided.
    */
   constructor(opts: SqsDeleteSettlerOptions) {
     super(opts);
-    this.#client = getComponent(opts.client, 'get', { name: 'client' });
-    this.#queueUrl = opts.queueUrl;
+    this.#clientProvider = getClientProvider(opts);
+    this.#queueUrlProvider = getQueueUrlProvider(opts);
   }
 
   /**
@@ -52,10 +50,11 @@ export class SqsDeleteSettler
    */
   async add(message: Message): Promise<void> {
     try {
-      const client = await this.#client();
+      const client = await this.#clientProvider();
+      const queueUrl = await this.#queueUrlProvider();
       await client.send(
         new DeleteMessageCommand({
-          QueueUrl: this.#queueUrl,
+          QueueUrl: queueUrl,
           ReceiptHandle: message.ReceiptHandle,
         }),
       );
