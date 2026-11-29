@@ -16,9 +16,11 @@ import {
 import { expect, use } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 
+import {
+  SqsBatchDeleteSettler,
+  SqsBatchDeleteSettlerOptions,
+} from './sqs-batch-delete-settler.js';
 import { ElasticMqQueues } from '../test/elasticmq-queues.js';
-import { SqsBatchDeleteSettler } from './sqs-batch-delete-settler.js';
-import { SqsBatchDeleteSettlerOptions } from './types/sqs-batch-delete-settler.js';
 
 use(chaiAsPromised);
 
@@ -62,7 +64,7 @@ describe('SqsBatchDeleteSettler', function () {
 
   const newSettler = (opts: Partial<SqsBatchDeleteSettlerOptions> = {}) => {
     const settler = new SqsBatchDeleteSettler({
-      client: () => queues.client,
+      client: queues.client,
       queueUrl,
       visibilityTimeoutSeconds: 60,
       flushIntervalMs: 20,
@@ -92,7 +94,7 @@ describe('SqsBatchDeleteSettler', function () {
       },
     } as unknown as SQSClient;
 
-    return { calls, client: () => client };
+    return { calls, client };
   };
 
   const spyClient = () => {
@@ -108,7 +110,7 @@ describe('SqsBatchDeleteSettler', function () {
       },
     } as unknown as SQSClient;
 
-    return { calls, client: () => client };
+    return { calls, client };
   };
 
   const fakeMessages = (count: number): Message[] =>
@@ -555,6 +557,88 @@ describe('SqsBatchDeleteSettler', function () {
       expect(() =>
         newSettler({ visibilityTimeoutSeconds: 1, safetyMarginMs: 1000 }),
       ).to.throw(RangeError);
+    });
+  });
+
+  describe('client and queue options', function () {
+    it('should accept a clientProvider function', async function () {
+      const { calls, client } = spyClient();
+      const settler = newSettler({
+        client: undefined,
+        clientProvider: () => client,
+      });
+
+      await settler.add({ MessageId: 'a', ReceiptHandle: 'h' });
+      await settler.stop();
+
+      expect(calls).to.have.lengthOf(1);
+    });
+
+    it('should accept a clientProvider object', async function () {
+      const { calls, client } = spyClient();
+      const settler = newSettler({
+        client: undefined,
+        clientProvider: { get: async () => client },
+      });
+
+      await settler.add({ MessageId: 'a', ReceiptHandle: 'h' });
+      await settler.stop();
+
+      expect(calls).to.have.lengthOf(1);
+    });
+
+    it('should resolve queueUrlProvider when a batch is sent', async function () {
+      const { calls, client } = spyClient();
+      let resolved = 0;
+      const settler = newSettler({
+        client,
+        queueUrl: undefined,
+        queueUrlProvider: () => {
+          resolved++;
+
+          return queueUrl;
+        },
+      });
+
+      expect(resolved).to.equal(0);
+
+      await settler.add({ MessageId: 'a', ReceiptHandle: 'h' });
+      await settler.stop();
+
+      expect(resolved).to.equal(1);
+      expect(calls[0].QueueUrl).to.equal(queueUrl);
+    });
+
+    it('should accept a queueUrlProvider object', async function () {
+      const { calls, client } = spyClient();
+      const settler = newSettler({
+        client,
+        queueUrl: undefined,
+        queueUrlProvider: { get: async () => queueUrl },
+      });
+
+      await settler.add({ MessageId: 'a', ReceiptHandle: 'h' });
+      await settler.stop();
+
+      expect(calls[0].QueueUrl).to.equal(queueUrl);
+    });
+
+    it('should throw if neither or both client options are given', function () {
+      expect(() => newSettler({ client: undefined })).to.throw(
+        'Either client or clientProvider must be provided',
+      );
+      expect(() =>
+        newSettler({ clientProvider: () => queues.client }),
+      ).to.throw('Only one of client or clientProvider may be provided');
+    });
+
+    it('should throw if neither or both queue options are given', function () {
+      expect(() => newSettler({ queueUrl: undefined })).to.throw(
+        'Either queueUrl or queueUrlProvider must be provided',
+      );
+      expect(() => newSettler({ queueUrlProvider: () => queueUrl })).to.throw(
+        'Only one of queueUrl or queueUrlProvider may be provided',
+      );
     });
   });
 
