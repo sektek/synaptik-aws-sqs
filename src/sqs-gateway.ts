@@ -1,4 +1,5 @@
 import {
+  AbstractComponent,
   AbstractService,
   CancellableSleep,
   CollectorComponent,
@@ -132,7 +133,10 @@ export type SqsGatewayEvents = EventHandlerEvents<Event> &
     'message:error': ErrorHandlerFn<Message>;
   };
 
-class ConvertingMessageProvider implements IterableProvider<Event> {
+class ConvertingMessageProvider
+  extends AbstractComponent
+  implements IterableProvider<Event>
+{
   #provider: SqsMessageProvider;
   #processor: SqsEventProcessor;
   #onConversionError: (error: Error, message: Message) => void;
@@ -146,19 +150,22 @@ class ConvertingMessageProvider implements IterableProvider<Event> {
     onConversionError: (error: Error, message: Message) => void,
     errorBackoffMs: number,
   ) {
+    super();
     this.#provider = provider;
     this.#processor = processor;
     this.#onConversionError = onConversionError;
     this.#errorBackoffMs = errorBackoffMs;
   }
 
-  start() {
+  async start(): Promise<void> {
     this.#stopped = false;
+    this.emit(SERVICE_STARTED);
   }
 
-  stop() {
+  async stop(): Promise<void> {
     this.#stopped = true;
     this.#backoff?.cancel();
+    this.emit(SERVICE_STOPPED);
   }
 
   async *values(): AsyncGenerator<Event> {
@@ -198,6 +205,29 @@ class ConvertingMessageProvider implements IterableProvider<Event> {
   }
 }
 
+class PendingSettlements extends AbstractComponent {
+  #pending = new Set<Promise<void>>();
+
+  async track(settlement: Promise<void>): Promise<void> {
+    this.#pending.add(settlement);
+
+    try {
+      await settlement;
+    } finally {
+      this.#pending.delete(settlement);
+    }
+  }
+
+  async start(): Promise<void> {
+    this.emit(SERVICE_STARTED);
+  }
+
+  async stop(): Promise<void> {
+    await Promise.allSettled(this.#pending);
+    this.emit(SERVICE_STOPPED);
+  }
+}
+
 /**
  * A gateway that polls an SQS queue, converts each message to an Event, runs
  * the handler and deletes the message only after the handler succeeded.
@@ -211,8 +241,10 @@ class ConvertingMessageProvider implements IterableProvider<Event> {
  *
  * The gateway wraps a `ProviderGateway` and builds an `SqsMessageProvider`,
  * an `SqsEventProcessor` and, unless `settler` is given, an
- * `SqsDeleteSettler` from its options. The components it builds register with
- * no `ProcessManager`; the gateway itself registers with `processManager`.
+ * `SqsDeleteSettler` from its options. It manages their lifecycles with two
+ * internal `ProcessManager`s, one for polling and one for settlement, which
+ * register with `processManager` together with the gateway, so the components
+ * it builds add no signal listeners of their own.
  *
  * For a successful message the events are `message:received`, `event:received`,
  * `event:processed`, `message:processed`, then the settler's `message:deleted`.
@@ -221,9 +253,11 @@ class ConvertingMessageProvider implements IterableProvider<Event> {
  * `message:error`. A failed poll emits `message:error` once, without a
  * message, and polling resumes after `errorBackoffMs`.
  *
- * `start()` starts the settler, the provider and then the polling. `stop()`
- * aborts the in-flight long poll, finishes the events already received, waits
- * for pending settlements, and stops the settler last. Messages received but
+ * `start()` starts the settlement manager (a startable settler) and then the
+ * polling manager (the message provider, the converter and the inner gateway).
+ * `stop()` stops the polling manager, which aborts the in-flight long poll and
+ * finishes the events already received, and then the settlement manager,
+ * which waits for pending settlements and stops the settler last. Messages received but
  * not yet queued for handling are dropped and reappear after their visibility
  * timeout.
  *
@@ -247,9 +281,10 @@ export class SqsGateway
   #source: ConvertingMessageProvider;
   #gateway: ProviderGateway;
   #settle: CollectorFn<Message>;
-  #settler: unknown;
   #results = new WeakMap<Event, unknown>();
-  #pendingSettlements = new Set<Promise<void>>();
+  #pending = new PendingSettlements();
+  #polling: ProcessManager;
+  #settlement: ProcessManager;
   #running = false;
 
   /**
@@ -258,18 +293,29 @@ export class SqsGateway
    *         `queueUrl`/`queueUrlProvider`, are provided.
    */
   constructor(opts: SqsGatewayOptions) {
-    super(opts);
+    const processManager =
+      opts.processManager ??
+      new ProcessManager({ loggerProvider: opts.loggerProvider });
 
-    const detached = new ProcessManager({});
+    super({ ...opts, processManager });
+
+    this.#polling = new ProcessManager({
+      loggerProvider: opts.loggerProvider,
+      processManager,
+    });
+    this.#settlement = new ProcessManager({
+      loggerProvider: opts.loggerProvider,
+      processManager,
+    });
+
     const maxNumberOfMessages =
       opts.maxNumberOfMessages ?? DEFAULT_MAX_NUMBER_OF_MESSAGES;
 
     this.#provider = new SqsMessageProvider({
       ...opts,
       maxNumberOfMessages,
-      processManager: detached,
+      processManager: this.#polling,
     });
-    detached.remove(this.#provider);
 
     this.#processor = new SqsEventProcessor(opts);
     this.#source = new ConvertingMessageProvider(
@@ -281,7 +327,6 @@ export class SqsGateway
 
     const settler = opts.settler ?? new SqsDeleteSettler(opts);
 
-    this.#settler = settler;
     this.#settle = getComponent(settler, 'add', { name: 'settler' });
 
     const handle = getEventHandlerComponent(opts.handler);
@@ -300,6 +345,14 @@ export class SqsGateway
       queueOptions: { maxSize: maxNumberOfMessages, ...opts.queueOptions },
     });
 
+    this.#polling.add(this.#source);
+    this.#polling.add(this.#gateway);
+    this.#settlement.add(this.#pending);
+
+    if (isStartable(settler) || isStoppable(settler)) {
+      this.#settlement.add(settler);
+    }
+
     this.#forwardEvents(settler);
   }
 
@@ -316,13 +369,8 @@ export class SqsGateway
     }
 
     try {
-      if (isStartable(this.#settler)) {
-        await this.#settler.start();
-      }
-
-      await this.#provider.start();
-      this.#source.start();
-      await this.#gateway.start();
+      await this.#settlement.start();
+      await this.#polling.start();
     } catch (err) {
       this.emit(SERVICE_START_ERROR, toError(err));
       throw err;
@@ -347,24 +395,19 @@ export class SqsGateway
 
     this.#running = false;
 
-    try {
-      this.#source.stop();
-      await this.#provider.stop();
-      await this.#gateway.stop();
-    } catch (err) {
-      this.emit(SERVICE_STOP_ERROR, toError(err));
-      throw err;
-    } finally {
-      await Promise.allSettled(this.#pendingSettlements);
+    const failures: unknown[] = [];
+
+    for (const lifecycle of [this.#polling, this.#settlement]) {
+      try {
+        await lifecycle.stop();
+      } catch (err) {
+        failures.push(err);
+      }
     }
 
-    try {
-      if (isStoppable(this.#settler)) {
-        await this.#settler.stop();
-      }
-    } catch (err) {
-      this.emit(SERVICE_STOP_ERROR, toError(err));
-      throw err;
+    if (failures.length > 0) {
+      this.emit(SERVICE_STOP_ERROR, toError(failures[0]));
+      throw failures[0];
     }
 
     this.emit(SERVICE_STOPPED);
@@ -412,15 +455,7 @@ export class SqsGateway
   }
 
   async #settleMessage(message: Message): Promise<void> {
-    const settlement = this.#addToSettler(message);
-
-    this.#pendingSettlements.add(settlement);
-
-    try {
-      await settlement;
-    } finally {
-      this.#pendingSettlements.delete(settlement);
-    }
+    await this.#pending.track(this.#addToSettler(message));
   }
 
   async #addToSettler(message: Message): Promise<void> {
