@@ -351,6 +351,20 @@ describe('SqsGateway', function () {
       expect(await counts()).to.deep.equal({ visible: 0, inFlight: 0 });
     });
 
+    it('should be started and stopped once by the ProcessManager', async function () {
+      const gateway = newGateway();
+      const lifecycle: string[] = [];
+
+      for (const name of ['service:started', 'service:stopped'] as const) {
+        gateway.on(name, () => lifecycle.push(name));
+      }
+
+      await processManager.start();
+      await processManager.stop();
+
+      expect(lifecycle).to.deep.equal(['service:started', 'service:stopped']);
+    });
+
     it('should emit the lifecycle events and tolerate repeated calls', async function () {
       const gateway = newGateway();
       const lifecycle: string[] = [];
