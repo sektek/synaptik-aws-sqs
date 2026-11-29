@@ -19,7 +19,7 @@ describe('SqsSendTransport', function () {
 
   beforeEach(function () {
     queues = new ElasticMqQueues();
-    transport = new SqsSendTransport({ client: () => queues.client });
+    transport = new SqsSendTransport({ client: queues.client });
   });
 
   afterEach(async function () {
@@ -39,6 +39,44 @@ describe('SqsSendTransport', function () {
 
     return Messages ?? [];
   }
+
+  it('should accept a clientProvider function', async function () {
+    const queueUrl = await queues.createQueue();
+    const provided = new SqsSendTransport({
+      clientProvider: () => queues.client,
+    });
+
+    await provided.send({ QueueUrl: queueUrl, MessageBody: 'hello' });
+
+    expect(await receive(queueUrl)).to.have.length(1);
+  });
+
+  it('should accept a clientProvider object with get', async function () {
+    const queueUrl = await queues.createQueue();
+    const provided = new SqsSendTransport({
+      clientProvider: { get: () => queues.client },
+    });
+
+    await provided.send({ QueueUrl: queueUrl, MessageBody: 'hello' });
+
+    expect(await receive(queueUrl)).to.have.length(1);
+  });
+
+  it('should throw when neither client nor clientProvider is given', function () {
+    expect(() => new SqsSendTransport({})).to.throw(
+      'Either client or clientProvider must be provided',
+    );
+  });
+
+  it('should throw when both client and clientProvider are given', function () {
+    expect(
+      () =>
+        new SqsSendTransport({
+          client: queues.client,
+          clientProvider: () => queues.client,
+        }),
+    ).to.throw('Only one of client or clientProvider may be provided');
+  });
 
   it('should deliver a message with its attributes to a standard queue', async function () {
     const queueUrl = await queues.createQueue();
@@ -119,7 +157,7 @@ describe('SqsSendTransport', function () {
   it('should work as the transport of an SqsChannel', async function () {
     const queueUrl = await queues.createQueue();
     const event = await new EventBuilder().create();
-    const channel = new SqsChannel({ queueUrl: () => queueUrl, transport });
+    const channel = new SqsChannel({ queueUrl, transport });
     const sent: SendMessageCommandInput[] = [];
     channel.on('message:sent', request => sent.push(request));
 
