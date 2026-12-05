@@ -6,3 +6,4 @@ export * from './sqs-client-provider.js';
 export * from './sqs-options.js';
 export * from './sqs-delete-settler.js';
 export * from './sqs-send-transport.js';
+export * from './sqs-batch-transport.js';
