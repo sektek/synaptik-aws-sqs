@@ -4,3 +4,4 @@ export * from './types/index.js';
 export * from './sqs-channel.js';
 export * from './sqs-client-provider.js';
 export * from './sqs-options.js';
+export * from './sqs-delete-settler.js';
