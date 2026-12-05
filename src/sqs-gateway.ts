@@ -1,7 +1,5 @@
 import {
-  AbstractComponent,
   AbstractService,
-  CancellableSleep,
   CollectorComponent,
   CollectorFn,
   ErrorHandlerFn,
@@ -19,7 +17,6 @@ import {
   isA,
   isStartable,
   isStoppable,
-  sleep,
   toError,
 } from '@sektek/utility-belt';
 import {
@@ -35,20 +32,20 @@ import {
 import { Message } from '@aws-sdk/client-sqs';
 
 import {
+  DEFAULT_MAX_NUMBER_OF_MESSAGES,
+  SqsMessageProvider,
+  SqsMessageProviderOptions,
+} from './sqs-message-provider.js';
+import {
   MESSAGE_DELETED,
   MESSAGE_DELETE_ERROR,
   SqsEventProcessorOptions,
   SqsQueueComponentOptions,
   SqsSettlerEvents,
 } from './types/index.js';
-import {
-  SqsMessageProvider,
-  SqsMessageProviderOptions,
-} from './sqs-message-provider.js';
 import { SqsDeleteSettler } from './sqs-delete-settler.js';
 import { SqsEventProcessor } from './sqs-event-processor.js';
 
-const DEFAULT_MAX_NUMBER_OF_MESSAGES = 10;
 const DEFAULT_FREQUENCY_MS = 0;
 const DEFAULT_ERROR_BACKOFF_MS = 1000;
 
@@ -74,8 +71,8 @@ export type SqsGatewayOptions = ServiceOptions &
      * Settles a message once it was processed successfully. Defaults to an
      * `SqsDeleteSettler` for the same client and queue.
      *
-     * The gateway adds each processed message to it, starts it with the
-     * gateway when it is startable, and stops it last on `stop()` when it is
+     * The gateway adds each processed message to it from the handler, starts it with
+     * the gateway when it is startable, and stops it last on `stop()` when it is
      * stoppable, so pending settlements are flushed after the in-flight
      * handlers finish. Do not also register a startable settler with a
      * `ProcessManager` that stops it before the gateway.
@@ -133,98 +130,42 @@ export type SqsGatewayEvents = EventHandlerEvents<Event> &
     'message:error': ErrorHandlerFn<Message>;
   };
 
-class ConvertingMessageProvider
-  extends AbstractComponent
-  implements IterableProvider<Event>
-{
+/**
+ * Receives a batch, converts each message in its own try/catch so one bad
+ * message does not abort the rest, and swallows a failed poll, which the
+ * message provider has already reported as `message:error`.
+ */
+class ConvertingMessageProvider implements IterableProvider<Event> {
   #provider: SqsMessageProvider;
   #processor: SqsEventProcessor;
   #onConversionError: (error: Error, message: Message) => void;
-  #errorBackoffMs: number;
-  #stopped = false;
-  #backoff: CancellableSleep | undefined;
 
   constructor(
     provider: SqsMessageProvider,
     processor: SqsEventProcessor,
     onConversionError: (error: Error, message: Message) => void,
-    errorBackoffMs: number,
   ) {
-    super();
     this.#provider = provider;
     this.#processor = processor;
     this.#onConversionError = onConversionError;
-    this.#errorBackoffMs = errorBackoffMs;
-  }
-
-  async start(): Promise<void> {
-    this.#stopped = false;
-    this.emit(SERVICE_STARTED);
-  }
-
-  async stop(): Promise<void> {
-    this.#stopped = true;
-    this.#backoff?.cancel();
-    this.emit(SERVICE_STOPPED);
   }
 
   async *values(): AsyncGenerator<Event> {
-    for (const message of await this.#receive()) {
-      if (this.#stopped) {
-        return;
-      }
+    let messages: Message[];
 
-      const event = await this.#convert(message);
-
-      if (event) {
-        yield event;
-      }
-    }
-  }
-
-  async #receive(): Promise<Message[]> {
     try {
-      return await this.#provider.values();
+      messages = await this.#provider.values();
     } catch {
-      this.#backoff = sleep(this.#errorBackoffMs);
-      await this.#backoff;
-      this.#backoff = undefined;
-
-      return [];
+      return;
     }
-  }
 
-  async #convert(message: Message): Promise<Event | undefined> {
-    try {
-      return await this.#processor.process(message);
-    } catch (err) {
-      this.#onConversionError(toError(err), message);
-
-      return undefined;
+    for (const message of messages) {
+      try {
+        yield await this.#processor.process(message);
+      } catch (err) {
+        this.#onConversionError(toError(err), message);
+      }
     }
-  }
-}
-
-class PendingSettlements extends AbstractComponent {
-  #pending = new Set<Promise<void>>();
-
-  async track(settlement: Promise<void>): Promise<void> {
-    this.#pending.add(settlement);
-
-    try {
-      await settlement;
-    } finally {
-      this.#pending.delete(settlement);
-    }
-  }
-
-  async start(): Promise<void> {
-    this.emit(SERVICE_STARTED);
-  }
-
-  async stop(): Promise<void> {
-    await Promise.allSettled(this.#pending);
-    this.emit(SERVICE_STOPPED);
   }
 }
 
@@ -257,9 +198,9 @@ class PendingSettlements extends AbstractComponent {
  * polling manager (the message provider, the converter and the inner gateway).
  * `stop()` stops the polling manager, which aborts the in-flight long poll and
  * finishes the events already received, and then the settlement manager,
- * which waits for pending settlements and stops the settler last. Messages received but
- * not yet queued for handling are dropped and reappear after their visibility
- * timeout.
+ * which stops the settler last so it flushes the settlements the handlers
+ * added. A batch already received is still queued and handled before the
+ * gateway stops.
  *
  * @example
  * ```ts
@@ -281,8 +222,7 @@ export class SqsGateway
   #source: ConvertingMessageProvider;
   #gateway: ProviderGateway;
   #settle: CollectorFn<Message>;
-  #results = new WeakMap<Event, unknown>();
-  #pending = new PendingSettlements();
+  #pollFailed = false;
   #polling: ProcessManager;
   #settlement: ProcessManager;
   #running = false;
@@ -322,8 +262,9 @@ export class SqsGateway
       this.#provider,
       this.#processor,
       (error, message) => this.emit('message:error', error, message),
-      opts.errorBackoffMs ?? DEFAULT_ERROR_BACKOFF_MS,
     );
+    const errorBackoffMs = opts.errorBackoffMs ?? DEFAULT_ERROR_BACKOFF_MS;
+    const frequency = opts.frequency ?? DEFAULT_FREQUENCY_MS;
 
     const settler = opts.settler ?? new SqsDeleteSettler(opts);
 
@@ -334,21 +275,19 @@ export class SqsGateway
     this.#gateway = new ProviderGateway({
       loggerProvider: opts.loggerProvider,
       provider: this.#source,
-      handler: async (event: Event) => {
-        const result = await handle(event);
-        this.#results.set(event, result);
-
-        return result;
-      },
+      handler: (event: Event) => this.#handle(handle, event),
       concurrency: opts.concurrency ?? maxNumberOfMessages,
-      frequency: opts.frequency ?? DEFAULT_FREQUENCY_MS,
+      intervalProvider: () => {
+        const failed = this.#pollFailed;
+
+        this.#pollFailed = false;
+
+        return failed ? errorBackoffMs : frequency;
+      },
       queueOptions: { maxSize: maxNumberOfMessages, ...opts.queueOptions },
     });
 
-    this.#polling.add(this.#source);
     this.#polling.add(this.#gateway);
-    this.#settlement.add(this.#pending);
-
     if (isStartable(settler) || isStoppable(settler)) {
       this.#settlement.add(settler);
     }
@@ -382,7 +321,7 @@ export class SqsGateway
 
   /**
    * Stops polling, aborts the in-flight long poll, finishes the events already
-   * received, waits for pending settlements and then stops the settler. Emits
+   * received and then stops the settler. Emits
    * `gateway:stopped` and `service:stopped`.
    *
    * @throws {Error} If the gateway or the settler fails to stop, after
@@ -417,13 +356,13 @@ export class SqsGateway
     this.#provider.on('message:received', message =>
       this.emit('message:received', message),
     );
-    this.#provider.on('message:error', error =>
-      this.emit('message:error', error),
-    );
+    this.#provider.on('message:error', error => {
+      this.#pollFailed = true;
+      this.emit('message:error', error);
+    });
     this.#gateway.on('gateway:started', () => this.emit('gateway:started'));
     this.#gateway.on('gateway:stopped', () => this.emit('gateway:stopped'));
     this.#gateway.on(EVENT_RECEIVED, event => this.emit(EVENT_RECEIVED, event));
-    this.#gateway.on(EVENT_PROCESSED, event => this.#onProcessed(event));
     this.#gateway.on(EVENT_ERROR, (error, event) =>
       this.#onError(error, event),
     );
@@ -438,27 +377,47 @@ export class SqsGateway
     }
   }
 
-  #onProcessed(event: Event) {
-    const result = this.#results.get(event);
+  async #handle(
+    handle: (event: Event) => unknown,
+    event: Event,
+  ): Promise<unknown> {
+    const result = await handle(event);
     const message = this.#processor.getMessage(event);
 
-    this.#results.delete(event);
-    this.emit(EVENT_PROCESSED, event, result);
+    this.#emitProcessed(event, message, result);
 
-    if (!message) {
-      return;
+    if (message) {
+      await this.#settleMessage(message);
     }
 
-    this.emit('message:processed', message, event, result);
+    return result;
+  }
 
-    this.#settleMessage(message);
+  /**
+   * Emits the success events. A listener that throws must not turn a handled
+   * message into an error or keep it from being settled, so listener failures
+   * are logged.
+   *
+   * @param event - The handled event.
+   * @param message - The message the event came from, if known.
+   * @param result - The handler result.
+   */
+  #emitProcessed(event: Event, message: Message | undefined, result: unknown) {
+    try {
+      this.emit(EVENT_PROCESSED, event, result);
+
+      if (message) {
+        this.emit('message:processed', message, event, result);
+      }
+    } catch (err) {
+      this.logger().error('a processed listener failed', {
+        error: err,
+        messageId: message?.MessageId,
+      });
+    }
   }
 
   async #settleMessage(message: Message): Promise<void> {
-    await this.#pending.track(this.#addToSettler(message));
-  }
-
-  async #addToSettler(message: Message): Promise<void> {
     try {
       await this.#settle(message);
     } catch (err) {
@@ -471,9 +430,10 @@ export class SqsGateway
 
   #onError(error: Error, event?: Event) {
     this.emit(EVENT_ERROR, error, event);
-
-    if (event) {
-      this.emit('message:error', error, this.#processor.getMessage(event));
-    }
+    this.emit(
+      'message:error',
+      error,
+      event ? this.#processor.getMessage(event) : undefined,
+    );
   }
 }

@@ -131,6 +131,21 @@ describe('SqsGateway', function () {
       expect(await counts()).to.deep.equal({ visible: 0, inFlight: 0 });
     });
 
+    it('should still delete the message when a processed listener throws', async function () {
+      const gateway = newGateway();
+      gateway.on('message:processed', () => {
+        throw new Error('listener failed');
+      });
+      await gateway.start();
+      await sendEvent('a');
+      await waitFor(() => log.includes('message:deleted'));
+      await sleep(30);
+
+      expect(log).to.not.include('event:error');
+      expect(log).to.not.include('message:error');
+      expect(await counts()).to.deep.equal({ visible: 0, inFlight: 0 });
+    });
+
     it('should pass the message, event and result to message:processed', async function () {
       const gateway = newGateway({ handler: () => 'result' });
       const seen: unknown[][] = [];
