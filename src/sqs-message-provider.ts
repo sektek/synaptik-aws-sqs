@@ -20,7 +20,8 @@ import { getClientProvider, getQueueUrlProvider } from './sqs-options.js';
 import { SqsQueueComponentOptions } from './types/index.js';
 
 const DEFAULT_WAIT_TIME_SECONDS = 20;
-const DEFAULT_MAX_NUMBER_OF_MESSAGES = 10;
+/** The most messages one poll receives when `maxNumberOfMessages` is unset. */
+export const DEFAULT_MAX_NUMBER_OF_MESSAGES = 10;
 
 /**
  * Events emitted by {@link SqsMessageProvider}, in addition to the service
