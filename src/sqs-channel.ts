@@ -22,7 +22,12 @@ import {
   SendMessageCommandInput,
 } from '@aws-sdk/client-sqs';
 
-import { SqsTransportComponent, SqsTransportEvents } from './types/index.js';
+import {
+  SqsQueueUrlOptions,
+  SqsTransportComponent,
+  SqsTransportEvents,
+} from './types/index.js';
+import { getQueueUrlProvider } from './sqs-options.js';
 
 const FIFO_SUFFIX = '.fifo';
 const DEFAULT_SERIALIZER = (event: Event) => JSON.stringify(event);
@@ -42,10 +47,8 @@ export type SqsChannelEvents<T extends Event = Event> = EventChannelEvents<T> &
  *
  * @template T - The event type.
  */
-export type SqsChannelOptions<T extends Event = Event> =
-  EventComponentOptions & {
-    /** Resolves the queue URL (not the ARN) an event is sent to. */
-    queueUrl: EventBasedStringProviderComponent<T>;
+export type SqsChannelOptions<T extends Event = Event> = EventComponentOptions &
+  SqsQueueUrlOptions<T> & {
     /** Hands the built message to AWS. */
     transport: SqsTransportComponent;
     /** Serializes the event into the message body. Defaults to `JSON.stringify`. */
@@ -112,7 +115,7 @@ export class SqsChannel<T extends Event = Event>
   constructor(opts: SqsChannelOptions<T>) {
     super(opts);
 
-    this.#queueUrl = getComponent(opts.queueUrl, 'get', { name: 'queueUrl' });
+    this.#queueUrl = getQueueUrlProvider<T>(opts);
     this.#serializer = getComponent(opts.serializer, 'get', {
       name: 'serializer',
       default: DEFAULT_SERIALIZER,

@@ -5,7 +5,7 @@ AWS SQS adapter for Synaptik, following the Gateway/Channel duality: `SqsChannel
 ## Design boundaries
 
 - `SqsChannel` publishes events, `SqsGateway` polls and processes messages, and small injectable components do the rest: transports, the message provider, the event processor and the settlers.
-- Components accept their dependencies through `*Component` types resolved with `getComponent`, as a class instance or a plain function. The AWS client is supplied as a `ProviderComponent<SQSClient>`. There is no default client and no environment assumptions.
+- Components accept their dependencies through `*Component` types resolved with `getComponent`, as a class instance or a plain function. Components take a `client` or a `clientProvider`, and a `queueUrl` or a `queueUrlProvider`, never both and never neither (`getClientProvider` and `getQueueUrlProvider` resolve them). `SqsClientProvider` builds a client from an explicit `clientConfig` and destroys only a client it created. Nothing reads the environment on its own.
 - A message is deleted only after it was processed successfully. A failed message is left for redelivery after the visibility timeout. Batched deletes must land before that timeout.
 - Delivery is at-least-once. Never claim exactly-once.
 - `message:sent` means AWS confirmed the message. A message accepted into a local batch is `message:queued`.
