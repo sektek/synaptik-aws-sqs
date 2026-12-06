@@ -325,7 +325,7 @@ describe('SqsGateway', function () {
   });
 
   describe('fetch failure', function () {
-    it('should emit message:error once, without a message', async function () {
+    it('should emit message:error once, without a message, then event:error', async function () {
       const gateway = newGateway({
         queueUrl: `${queueUrl}-missing`,
         errorBackoffMs: 5000,
@@ -338,7 +338,7 @@ describe('SqsGateway', function () {
 
       expect(errors).to.have.length(1);
       expect(errors[0][1]).to.be.undefined;
-      expect(log).to.deep.equal(['message:error']);
+      expect(log).to.deep.equal(['message:error', 'event:error']);
 
       const started = Date.now();
       await gateway.stop();

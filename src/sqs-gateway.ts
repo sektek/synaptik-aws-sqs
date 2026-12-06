@@ -4,8 +4,8 @@ import {
   CollectorFn,
   ErrorHandlerFn,
   EventEmittingService,
-  IterableProvider,
   ProcessManager,
+  ProcessingIterableProvider,
   QueueOptions,
   SERVICE_STARTED,
   SERVICE_START_ERROR,
@@ -14,6 +14,7 @@ import {
   ServiceEvents,
   ServiceOptions,
   getComponent,
+  ignore,
   isA,
   isStartable,
   isStoppable,
@@ -131,47 +132,6 @@ export type SqsGatewayEvents<T extends Event = Event> = EventHandlerEvents<T> &
   };
 
 /**
- * Receives a batch, converts each message in its own try/catch so one bad
- * message does not abort the rest, and swallows a failed poll, which the
- * message provider has already reported as `message:error`.
- */
-class ConvertingMessageProvider<
-  T extends Event,
-> implements IterableProvider<T> {
-  #provider: SqsMessageProvider;
-  #processor: SqsEventProcessor<T>;
-  #onConversionError: (error: Error, message: Message) => void;
-
-  constructor(
-    provider: SqsMessageProvider,
-    processor: SqsEventProcessor<T>,
-    onConversionError: (error: Error, message: Message) => void,
-  ) {
-    this.#provider = provider;
-    this.#processor = processor;
-    this.#onConversionError = onConversionError;
-  }
-
-  async *values(): AsyncGenerator<T> {
-    let messages: Message[];
-
-    try {
-      messages = await this.#provider.values();
-    } catch {
-      return;
-    }
-
-    for (const message of messages) {
-      try {
-        yield await this.#processor.process(message);
-      } catch (err) {
-        this.#onConversionError(toError(err), message);
-      }
-    }
-  }
-}
-
-/**
  * A gateway that polls an SQS queue, converts each message to an Event, runs
  * the handler and deletes the message only after the handler succeeded.
  *
@@ -194,10 +154,11 @@ class ConvertingMessageProvider<
  * A conversion failure emits `message:error` with the message, and the rest of
  * the batch is still handled. A handler failure emits `event:error` and then
  * `message:error`. A failed poll emits `message:error` once, without a
- * message, and polling resumes after `errorBackoffMs`.
+ * message, then an `event:error` without an event, and polling resumes after
+ * `errorBackoffMs`.
  *
  * `start()` starts the settlement manager (a startable settler) and then the
- * polling manager (the message provider, the converter and the inner gateway).
+ * polling manager (the message provider and the inner gateway).
  * `stop()` stops the polling manager, which aborts the in-flight long poll and
  * finishes the events already received, and then the settlement manager,
  * which stops the settler last so it flushes the settlements the handlers
@@ -223,7 +184,7 @@ export class SqsGateway<T extends Event = Event>
 {
   #provider: SqsMessageProvider;
   #processor: SqsEventProcessor<T>;
-  #source: ConvertingMessageProvider<T>;
+  #source: ProcessingIterableProvider<Message, T>;
   #gateway: ProviderGateway<T>;
   #settle: CollectorFn<Message>;
   #pollFailed = false;
@@ -262,11 +223,11 @@ export class SqsGateway<T extends Event = Event>
     });
 
     this.#processor = new SqsEventProcessor<T>(opts);
-    this.#source = new ConvertingMessageProvider(
-      this.#provider,
-      this.#processor,
-      (error, message) => this.emit('message:error', error, message),
-    );
+    this.#source = new ProcessingIterableProvider({
+      provider: this.#provider,
+      processor: this.#processor,
+      errorHandler: ignore,
+    });
     const errorBackoffMs = opts.errorBackoffMs ?? DEFAULT_ERROR_BACKOFF_MS;
     const frequency = opts.frequency ?? DEFAULT_FREQUENCY_MS;
 
@@ -364,6 +325,9 @@ export class SqsGateway<T extends Event = Event>
       this.#pollFailed = true;
       this.emit('message:error', error);
     });
+    this.#source.on('error', (error, message) =>
+      this.emit('message:error', error, message),
+    );
     this.#gateway.on('gateway:started', () => this.emit('gateway:started'));
     this.#gateway.on('gateway:stopped', () => this.emit('gateway:stopped'));
     this.#gateway.on(EVENT_RECEIVED, event => this.emit(EVENT_RECEIVED, event));
@@ -431,10 +395,9 @@ export class SqsGateway<T extends Event = Event>
 
   #onError(error: Error, event?: Event) {
     this.emit(EVENT_ERROR, error, event);
-    this.emit(
-      'message:error',
-      error,
-      event ? this.#processor.getMessage(event) : undefined,
-    );
+
+    if (event) {
+      this.emit('message:error', error, this.#processor.getMessage(event));
+    }
   }
 }
