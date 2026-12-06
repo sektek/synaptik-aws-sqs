@@ -196,6 +196,29 @@ describe('SqsGateway', function () {
     });
   });
 
+  describe('event type', function () {
+    it('should hand the handler the events its deserializer produced', async function () {
+      type OrderEvent = Event & { type: 'order' };
+      const orders: OrderEvent[] = [];
+      const gateway = new SqsGateway<OrderEvent>({
+        client: queues.client,
+        queueUrl,
+        waitTimeSeconds: 1,
+        processManager,
+        deserializer: body => ({ ...JSON.parse(body), type: 'order' }),
+        handler: (event: OrderEvent) => {
+          orders.push(event);
+        },
+      });
+      gateways.push(gateway);
+      await gateway.start();
+      await sendEvent('a');
+      await waitFor(() => orders.length === 1);
+
+      expect(orders[0].type).to.equal('order');
+    });
+  });
+
   describe('conversion failure', function () {
     it('should emit message:error and still handle the rest of the batch', async function () {
       const gateway = newGateway();
@@ -233,7 +256,7 @@ describe('SqsGateway', function () {
 
       let attempts = 0;
       const gateway = newGateway({
-        handler: event => {
+        handler: (event: Event) => {
           log.push('handler');
           attempts++;
 
@@ -338,7 +361,7 @@ describe('SqsGateway', function () {
       let entered = 0;
       const gateway = newGateway({
         settler,
-        handler: async event => {
+        handler: async (event: Event) => {
           entered++;
           await released;
           handled.push(event);

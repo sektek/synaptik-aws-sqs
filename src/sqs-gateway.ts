@@ -53,10 +53,12 @@ const DEFAULT_ERROR_BACKOFF_MS = 1000;
  * Options for {@link SqsGateway}. Exactly one of `client` and
  * `clientProvider`, and exactly one of `queueUrl` and `queueUrlProvider`, is
  * required.
+ *
+ * @template T - The event type.
  */
-export type SqsGatewayOptions = ServiceOptions &
+export type SqsGatewayOptions<T extends Event = Event> = ServiceOptions &
   SqsQueueComponentOptions &
-  SqsEventProcessorOptions &
+  SqsEventProcessorOptions<T> &
   Pick<
     SqsMessageProviderOptions,
     | 'waitTimeSeconds'
@@ -66,7 +68,7 @@ export type SqsGatewayOptions = ServiceOptions &
     | 'messageSystemAttributeNames'
   > & {
     /** Handles each event. A handler that rejects leaves the message queued. */
-    handler: EventEndpointComponent<Event>;
+    handler: EventEndpointComponent<T>;
     /**
      * Settles a message once it was processed successfully. Defaults to an
      * `SqsDeleteSettler` for the same client and queue.
@@ -104,8 +106,10 @@ export type SqsGatewayOptions = ServiceOptions &
  * Events emitted by {@link SqsGateway}: the event handler events, the service
  * and gateway lifecycle events, the settler events, and the `message:*`
  * events.
+ *
+ * @template T - The event type.
  */
-export type SqsGatewayEvents = EventHandlerEvents<Event> &
+export type SqsGatewayEvents<T extends Event = Event> = EventHandlerEvents<T> &
   ServiceEvents &
   SqsSettlerEvents & {
     /** The gateway started polling. */
@@ -118,11 +122,7 @@ export type SqsGatewayEvents = EventHandlerEvents<Event> &
      * A message was handled successfully. Emitted after `event:processed` and
      * before the message is handed to the settler.
      */
-    'message:processed': (
-      message: Message,
-      event: Event,
-      result: unknown,
-    ) => void;
+    'message:processed': (message: Message, event: T, result: unknown) => void;
     /**
      * Retrieving, converting or handling failed. A failed poll carries no
      * message. The message is not deleted.
@@ -135,14 +135,16 @@ export type SqsGatewayEvents = EventHandlerEvents<Event> &
  * message does not abort the rest, and swallows a failed poll, which the
  * message provider has already reported as `message:error`.
  */
-class ConvertingMessageProvider implements IterableProvider<Event> {
+class ConvertingMessageProvider<
+  T extends Event,
+> implements IterableProvider<T> {
   #provider: SqsMessageProvider;
-  #processor: SqsEventProcessor;
+  #processor: SqsEventProcessor<T>;
   #onConversionError: (error: Error, message: Message) => void;
 
   constructor(
     provider: SqsMessageProvider,
-    processor: SqsEventProcessor,
+    processor: SqsEventProcessor<T>,
     onConversionError: (error: Error, message: Message) => void,
   ) {
     this.#provider = provider;
@@ -150,7 +152,7 @@ class ConvertingMessageProvider implements IterableProvider<Event> {
     this.#onConversionError = onConversionError;
   }
 
-  async *values(): AsyncGenerator<Event> {
+  async *values(): AsyncGenerator<T> {
     let messages: Message[];
 
     try {
@@ -202,6 +204,8 @@ class ConvertingMessageProvider implements IterableProvider<Event> {
  * added. A batch already received is still queued and handled before the
  * gateway stops.
  *
+ * @template T - The event type.
+ *
  * @example
  * ```ts
  * const gateway = new SqsGateway({
@@ -213,14 +217,14 @@ class ConvertingMessageProvider implements IterableProvider<Event> {
  * await gateway.start();
  * ```
  */
-export class SqsGateway
+export class SqsGateway<T extends Event = Event>
   extends AbstractService
-  implements EventEmittingService<SqsGatewayEvents>
+  implements EventEmittingService<SqsGatewayEvents<T>>
 {
   #provider: SqsMessageProvider;
-  #processor: SqsEventProcessor;
-  #source: ConvertingMessageProvider;
-  #gateway: ProviderGateway;
+  #processor: SqsEventProcessor<T>;
+  #source: ConvertingMessageProvider<T>;
+  #gateway: ProviderGateway<T>;
   #settle: CollectorFn<Message>;
   #pollFailed = false;
   #polling: ProcessManager;
@@ -232,7 +236,7 @@ export class SqsGateway
    * @throws {Error} If neither or both of `client`/`clientProvider`, or of
    *         `queueUrl`/`queueUrlProvider`, are provided.
    */
-  constructor(opts: SqsGatewayOptions) {
+  constructor(opts: SqsGatewayOptions<T>) {
     const processManager =
       opts.processManager ??
       new ProcessManager({ loggerProvider: opts.loggerProvider });
@@ -257,7 +261,7 @@ export class SqsGateway
       processManager: this.#polling,
     });
 
-    this.#processor = new SqsEventProcessor(opts);
+    this.#processor = new SqsEventProcessor<T>(opts);
     this.#source = new ConvertingMessageProvider(
       this.#provider,
       this.#processor,
@@ -272,10 +276,10 @@ export class SqsGateway
 
     const handle = getEventHandlerComponent(opts.handler);
 
-    this.#gateway = new ProviderGateway({
+    this.#gateway = new ProviderGateway<T>({
       loggerProvider: opts.loggerProvider,
       provider: this.#source,
-      handler: (event: Event) => this.#handle(handle, event),
+      handler: (event: T) => this.#handle(handle, event),
       concurrency: opts.concurrency ?? maxNumberOfMessages,
       intervalProvider: () => {
         const failed = this.#pollFailed;
@@ -377,10 +381,7 @@ export class SqsGateway
     }
   }
 
-  async #handle(
-    handle: (event: Event) => unknown,
-    event: Event,
-  ): Promise<unknown> {
+  async #handle(handle: (event: T) => unknown, event: T): Promise<unknown> {
     const result = await handle(event);
     const message = this.#processor.getMessage(event);
 
@@ -402,7 +403,7 @@ export class SqsGateway
    * @param message - The message the event came from, if known.
    * @param result - The handler result.
    */
-  #emitProcessed(event: Event, message: Message | undefined, result: unknown) {
+  #emitProcessed(event: T, message: Message | undefined, result: unknown) {
     try {
       this.emit(EVENT_PROCESSED, event, result);
 
