@@ -8,3 +8,4 @@ export * from './sqs-delete-settler.js';
 export * from './sqs-send-transport.js';
 export * from './sqs-batch-transport.js';
 export * from './sqs-batch-delete-settler.js';
+export * from './sqs-gateway.js';
